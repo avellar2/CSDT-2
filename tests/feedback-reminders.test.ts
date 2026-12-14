@@ -8,10 +8,13 @@ import {
   feedbackReminderEmailExclusion,
 } from "@/utils/feedback/config";
 import {
+  planReminderGroupSend,
   planReminderRecipients,
+  type ReminderGroupRow,
   type ReminderInviteRow,
 } from "@/utils/feedback/reminders";
 import { buildFeedbackReminderEmail } from "@/utils/feedback/email";
+import { encryptFeedbackToken } from "@/utils/feedback/tokens";
 
 const readSrc = (relative: string) =>
   fs.readFileSync(path.join(process.cwd(), relative), "utf8");
@@ -244,6 +247,213 @@ describe("Template do lembrete", () => {
   });
 });
 
+function schoolRow(
+  id: number,
+  overrides: Partial<ReminderGroupRow["Invite"]["School"]> = {},
+): ReminderGroupRow["Invite"]["School"] {
+  return {
+    id,
+    name: `EM ${id}`,
+    district: "1",
+    inep: 33000000 + id,
+    students: 100,
+    parentSchoolId: null,
+    surveyUnitType: null,
+    surveyEligible: null,
+    surveyAuditReason: null,
+    ...overrides,
+  };
+}
+
+function groupRow(
+  id: number,
+  overrides: {
+    answered?: boolean;
+    status?: string;
+    email?: string;
+    expiresAt?: Date;
+    inviteStatus?: string;
+    inviteExpiresAt?: Date;
+    school?: ReturnType<typeof schoolRow>;
+    tokenCipher?: string | null;
+  } = {},
+): ReminderGroupRow {
+  const email = overrides.email ?? "grupo@edu.br";
+  return {
+    id,
+    inviteId: 100 + id,
+    status: overrides.status ?? "PENDING",
+    recipientEmail: email,
+    recipientEmailNormalized: email.toLowerCase(),
+    ccStatus: null,
+    tokenCipher:
+      overrides.tokenCipher === undefined
+        ? encryptFeedbackToken(`token-${id}`)
+        : overrides.tokenCipher,
+    expiresAt: overrides.expiresAt ?? FUTURE,
+    attempts: 0,
+    maxAttempts: 4,
+    Invite: {
+      id: 100 + id,
+      status: overrides.inviteStatus ?? "SENT",
+      expiresAt: overrides.inviteExpiresAt ?? FUTURE,
+      FeedbackResponse: overrides.answered ? { id: 900 + id } : null,
+      School: overrides.school ?? schoolRow(id),
+    },
+  };
+}
+
+describe("Grupo compartilhado — decisão imediatamente antes do SMTP", () => {
+  it("linha primária respondeu antes do processamento: envia só o link restante", () => {
+    const decision = planReminderGroupSend({
+      rows: [
+        groupRow(1, { answered: true }),
+        groupRow(2),
+      ],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("SEND");
+    if (decision.kind === "SEND") {
+      expect(decision.sendable.map((entry) => entry.row.id)).toEqual([2]);
+      expect(decision.cancelledAnswered).toEqual([1]);
+    }
+  });
+
+  it("linha primária respondeu durante o processamento: envia só a outra", () => {
+    const decision = planReminderGroupSend({
+      rows: [
+        groupRow(1, { answered: true, status: "PROCESSING" }),
+        groupRow(2, { status: "PROCESSING" }),
+      ],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("SEND");
+    if (decision.kind === "SEND") {
+      expect(decision.sendable.map((entry) => entry.row.id)).toEqual([2]);
+      expect(decision.cancelledAnswered).toEqual([1]);
+    }
+  });
+
+  it("todas as escolas restantes responderam antes do envio: cancela", () => {
+    const decision = planReminderGroupSend({
+      rows: [
+        groupRow(1, { answered: true, status: "PROCESSING" }),
+        groupRow(2, { answered: true, status: "PROCESSING" }),
+      ],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledAnswered.sort()).toEqual([1, 2]);
+    }
+  });
+
+  it("token expirado durante a espera: cancela sem enviar", () => {
+    const decision = planReminderGroupSend({
+      rows: [groupRow(1, { expiresAt: new Date("2026-12-01T00:00:00Z") })],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledInvalid[0].reason).toContain("expirado");
+    }
+  });
+
+  it("escola deixa de ser elegível: cancela sem enviar", () => {
+    const decision = planReminderGroupSend({
+      rows: [
+        groupRow(1, {
+          school: schoolRow(1, {
+            surveyUnitType: "ADMIN_SECTOR",
+            surveyEligible: false,
+            district: "SEDE",
+            inep: 0,
+            students: 0,
+          }),
+        }),
+      ],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledInvalid[0].reason).toContain("unidade escolar");
+    }
+  });
+
+  it("endereço pessoal excluído: cancela sem enviar", () => {
+    const decision = planReminderGroupSend({
+      rows: [
+        groupRow(1, {
+          email: "vandersonavellar1997@gmail.com",
+        }),
+      ],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledInvalid[0].reason).toContain("pessoal");
+    }
+  });
+
+  it("lote pausado ou cancelado: não envia", () => {
+    for (const batchStatus of ["PAUSED", "CANCELLED", "COMPLETED", "READY"]) {
+      const decision = planReminderGroupSend({
+        rows: [groupRow(1, { status: "PROCESSING" })],
+        now: NOW,
+        batchStatus,
+        campaignStatus: "SENT",
+      });
+      expect(decision.kind, batchStatus).toBe("SKIP");
+    }
+  });
+
+  it("campanha encerrada: cancela todos os links", () => {
+    const decision = planReminderGroupSend({
+      rows: [groupRow(1, { status: "PROCESSING" })],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "CLOSED",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledInvalid[0].reason).toContain("encerrada");
+    }
+  });
+
+  it("token de lembrete ausente/adulterado: cancela sem enviar", () => {
+    const decision = planReminderGroupSend({
+      rows: [groupRow(1, { tokenCipher: "v1.invalido" })],
+      now: NOW,
+      batchStatus: "SENDING",
+      campaignStatus: "SENT",
+    });
+
+    expect(decision.kind).toBe("CANCEL");
+    if (decision.kind === "CANCEL") {
+      expect(decision.cancelledInvalid[0].reason).toContain("Token");
+    }
+  });
+});
+
 describe("Segurança do reenvio", () => {
   it("preparar o lote não envia e-mail", () => {
     const source = readSrc("src/utils/feedback/reminders.ts");
@@ -269,23 +479,31 @@ describe("Segurança do reenvio", () => {
     expect(authorizeBlock).toContain("reconcileReminderElection");
   });
 
-  it("a fila reconsulta a resposta imediatamente antes de cada envio", () => {
+  it("a fila reivindica o grupo atomicamente e revalida todas as escolas antes do SMTP", () => {
     const source = readSrc("src/utils/feedback/reminders.ts");
+    expect(source).toContain("FOR UPDATE");
+    expect(source).toContain("claimReminderGroup");
+    expect(source).toContain("planReminderGroupSend");
+    expect(source).toContain("loadReminderGroupRows");
+    expect(source).toContain("freshRows");
+    expect(source).toContain("releaseStaleReminderProcessing");
+    expect(source).toContain("finalizeSendingReminderBatches");
+    expect(source).toContain("SKIPPED_ANSWERED");
+    expect(source).toContain("status: \"PROCESSING\"");
+    expect(source).toContain("aceite SMTP incerto");
     const queueBlock = source.slice(
       source.indexOf("export async function processFeedbackReminderQueue"),
       source.indexOf("export async function finalizeReminderBatchIfDone"),
     );
-    expect(queueBlock).toContain("FeedbackResponse");
-    expect(queueBlock).toContain("SKIPPED_ANSWERED");
-    expect(queueBlock).toContain("status: \"PROCESSING\"");
-    expect(queueBlock).toContain("where: { id: job.id, status: \"PENDING\" }");
-    expect(queueBlock).toContain("claim.count === 0");
+    expect(queueBlock).not.toContain("isPrimaryForEmail");
   });
 
-  it("não altera convites respondidos nem cria outra campanha", () => {
+  it("não altera convites respondidos, respostas, campanha ou estatísticas", () => {
     const source = readSrc("src/utils/feedback/reminders.ts");
     expect(source).not.toContain("feedbackCampaign.create");
+    expect(source).not.toContain("feedbackCampaign.update");
     expect(source).not.toContain("feedbackInvite.update");
+    expect(source).not.toContain("feedbackResponse.update");
     expect(source).not.toContain("feedbackResponse.delete");
   });
 

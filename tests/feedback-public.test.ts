@@ -289,6 +289,40 @@ describe("API pública da pesquisa", () => {
     );
   });
 
+  it("token original e token de lembrete disputando a mesma resposta: só um vence", async () => {
+    const originalToken = generateFeedbackToken();
+    const reminderToken = generateFeedbackToken();
+    const invite = makeInvite();
+
+    inviteFindUnique.mockImplementation(async (args: { where: { tokenHash: string } }) => {
+      if (args.where.tokenHash === hashFeedbackToken(originalToken)) return invite;
+      return null;
+    });
+    reminderFindUnique.mockResolvedValue({
+      id: 77,
+      status: "SENT",
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      Invite: invite,
+    });
+    responseFindUnique.mockResolvedValue(null);
+    responseCreate
+      .mockResolvedValueOnce({ id: 44 })
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
+          code: "P2002",
+          clientVersion: "test",
+        }),
+      );
+
+    const first = await submitFeedbackResponse(originalToken, validPayload());
+    const second = await submitFeedbackResponse(reminderToken, validPayload());
+
+    expect(first).toEqual({ ok: true, responseId: 44 });
+    expect(second.ok).toBe(false);
+    if (!second.ok) expect(second.status).toBe(409);
+    expect(responseCreate).toHaveBeenCalledTimes(2);
+  });
+
   it("token de lembrete cancelado é inválido", async () => {
     const reminderToken = generateFeedbackToken();
     inviteFindUnique.mockResolvedValue(null);

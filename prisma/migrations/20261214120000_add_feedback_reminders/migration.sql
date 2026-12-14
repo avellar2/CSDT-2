@@ -77,6 +77,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS "FeedbackReminderBatch_one_active_per_campaign
 CREATE UNIQUE INDEX IF NOT EXISTS "FeedbackReminder_tokenHash_key" ON "public"."FeedbackReminder"("tokenHash");
 CREATE UNIQUE INDEX IF NOT EXISTS "FeedbackReminder_batchId_inviteId_key" ON "public"."FeedbackReminder"("batchId", "inviteId");
 CREATE INDEX IF NOT EXISTS "FeedbackReminder_status_nextAttemptAt_idx" ON "public"."FeedbackReminder"("status", "nextAttemptAt");
+CREATE INDEX IF NOT EXISTS "FeedbackReminder_status_claimedAt_idx" ON "public"."FeedbackReminder"("status", "claimedAt");
+CREATE INDEX IF NOT EXISTS "FeedbackReminder_batchId_status_idx" ON "public"."FeedbackReminder"("batchId", "status");
 CREATE INDEX IF NOT EXISTS "FeedbackReminder_campaignId_status_idx" ON "public"."FeedbackReminder"("campaignId", "status");
 CREATE INDEX IF NOT EXISTS "FeedbackReminder_recipientEmailNormalized_idx" ON "public"."FeedbackReminder"("recipientEmailNormalized");
 CREATE INDEX IF NOT EXISTS "FeedbackReminder_batchId_recipientEmailNormalized_idx" ON "public"."FeedbackReminder"("batchId", "recipientEmailNormalized");

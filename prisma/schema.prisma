@@ -1405,6 +1405,8 @@ model FeedbackReminder {
 
   @@unique([batchId, inviteId])
   @@index([status, nextAttemptAt])
+  @@index([status, claimedAt])
+  @@index([batchId, status])
   @@index([campaignId, status])
   @@index([recipientEmailNormalized])
   @@index([batchId, recipientEmailNormalized])

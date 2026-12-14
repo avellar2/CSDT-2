@@ -280,6 +280,15 @@ export async function submitFeedbackResponse(
             lastError: "Resposta recebida antes do envio do lembrete.",
           },
         });
+
+        // Se o lote ficou sem mensagens pendentes, conclui imediatamente em
+        // vez de deixá-lo em SENDING até a próxima execução da fila.
+        try {
+          const { finalizeSendingReminderBatches } = await import("./reminders");
+          await finalizeSendingReminderBatches(5);
+        } catch {
+          // A fila também conclui lotes vazios na próxima execução.
+        }
       }
     } catch {
       // A resposta já foi gravada; a fila revalida a resposta antes de enviar.

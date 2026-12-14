@@ -265,6 +265,24 @@ export function isReminderStorageMissing(error: unknown): boolean {
   );
 }
 
+/**
+ * Conflito de lock/transação durante o claim do grupo. Nesse caso outro worker
+ * está processando o mesmo e-mail; o correto é ignorar este candidato, não
+ * falhar a execução inteira.
+ */
+export function isReminderClaimContention(error: unknown): boolean {
+  if (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    (error.code === "P2028" || error.code === "P2034")
+  ) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /lock timeout|could not obtain lock|deadlock detected|transaction.*(closed|timeout)/i.test(
+    message,
+  );
+}
+
 async function loadCampaignForReminder(campaignId: number) {
   const campaign = await prisma.feedbackCampaign.findUnique({
     where: { id: campaignId },
@@ -987,32 +1005,453 @@ export interface ReminderQueueResult {
   cancelledAnswered: number;
 }
 
-interface QueueReminder {
+/**
+ * Tempo máximo que uma linha pode permanecer PROCESSING antes de ser
+ * considerada abandonada. O limite de execução da fila é de 60s; 10 minutos
+ * dão margem para latência do SMTP sem risco de reenvio.
+ */
+const REMINDER_PROCESSING_TIMEOUT_MS = 10 * 60 * 1000;
+
+export interface ReminderGroupRow {
   id: number;
-  batchId: number;
-  campaignId: number;
   inviteId: number;
+  status: string;
   recipientEmail: string;
   recipientEmailNormalized: string;
-  isPrimaryForEmail: boolean;
-  status: string;
+  ccStatus: string | null;
+  tokenCipher: string | null;
+  expiresAt: Date;
   attempts: number;
   maxAttempts: number;
-  ccStatus: string | null;
-  Batch: { id: number; status: string; subject: string; introText: string | null };
-  Campaign: {
+  Invite: {
     id: number;
-    channel: string;
     status: string;
-    deadline: Date | null;
+    expiresAt: Date;
+    FeedbackResponse: { id: number } | null;
+    School: ReminderSchool;
   };
-  Invite: { School: ReminderSchool };
+}
+
+export interface ReminderInvalidRow {
+  id: number;
+  reason: string;
+}
+
+export type ReminderGroupDecision =
+  | {
+      kind: "SEND";
+      sendable: Array<{ row: ReminderGroupRow; token: string }>;
+      cancelledAnswered: number[];
+      cancelledInvalid: ReminderInvalidRow[];
+    }
+  | {
+      kind: "CANCEL";
+      cancelledAnswered: number[];
+      cancelledInvalid: ReminderInvalidRow[];
+      reason: string;
+    }
+  | { kind: "SKIP"; reason: string };
+
+function activeReminderRows(rows: ReminderGroupRow[]): ReminderGroupRow[] {
+  return rows.filter((row) => ["PENDING", "PROCESSING"].includes(row.status));
 }
 
 /**
- * Processa um lote pequeno de lembretes. Idempotente por linha: a reivindicação
- * é condicional; antes de cada envio a resposta do convite original é
- * consultada novamente. Só processa linhas primárias de lotes em SENDING.
+ * Decide o destino de um grupo (mesmo e-mail compartilhado) já reivindicado.
+ *
+ * Função pura e testável: recebe a fotografia das linhas e das condições do
+ * lote/campanha e devolve exatamente quais links podem ser enviados, quais
+ * escolas já responderam e quais deixaram de ser elegíveis. Ela é executada
+ * novamente imediatamente antes do SMTP.
+ */
+export function planReminderGroupSend(input: {
+  rows: ReminderGroupRow[];
+  now: Date;
+  batchStatus: string;
+  campaignStatus: string;
+}): ReminderGroupDecision {
+  if (input.batchStatus !== "SENDING") {
+    return { kind: "SKIP", reason: `Lote ${input.batchStatus}.` };
+  }
+
+  const active = activeReminderRows(input.rows);
+
+  if (input.campaignStatus === "CLOSED") {
+    return {
+      kind: "CANCEL",
+      cancelledAnswered: [],
+      cancelledInvalid: active.map((row) => ({
+        id: row.id,
+        reason: "Campanha encerrada antes do envio do lembrete.",
+      })),
+      reason: "Campanha encerrada.",
+    };
+  }
+
+  const cancelledAnswered: number[] = [];
+  const cancelledInvalid: ReminderInvalidRow[] = [];
+  const sendable: Array<{ row: ReminderGroupRow; token: string }> = [];
+
+  for (const row of active) {
+    if (row.Invite.FeedbackResponse) {
+      cancelledAnswered.push(row.id);
+      continue;
+    }
+
+    const invalid = (reason: string) =>
+      cancelledInvalid.push({ id: row.id, reason });
+
+    if (
+      ["FAILED", "EXCLUDED", "EXPIRED", "ANSWERED"].includes(
+        row.Invite.status,
+      )
+    ) {
+      invalid(`Convite original em estado ${row.Invite.status}.`);
+      continue;
+    }
+
+    if (classifySchoolUnit(row.Invite.School).type !== "SCHOOL") {
+      invalid("Cadastro não é unidade escolar; reenvio oficial bloqueado.");
+      continue;
+    }
+
+    const exclusion = feedbackReminderEmailExclusion(row.recipientEmail);
+    if (exclusion) {
+      invalid(exclusion);
+      continue;
+    }
+
+    if (!isValidSchoolEmail(row.recipientEmail)) {
+      invalid("E-mail institucional inválido para reenvio.");
+      continue;
+    }
+
+    if (
+      row.expiresAt.getTime() <= input.now.getTime() ||
+      row.Invite.expiresAt.getTime() <= input.now.getTime()
+    ) {
+      invalid("Link de lembrete expirado.");
+      continue;
+    }
+
+    const token = row.tokenCipher
+      ? decryptFeedbackToken(row.tokenCipher)
+      : null;
+    if (!token) {
+      invalid("Token do lembrete indisponível ou inválido.");
+      continue;
+    }
+
+    sendable.push({ row, token });
+  }
+
+  if (sendable.length === 0) {
+    return {
+      kind: "CANCEL",
+      cancelledAnswered,
+      cancelledInvalid,
+      reason:
+        cancelledAnswered.length > 0
+          ? "Todas as escolas do endereço já responderam."
+          : "Nenhuma escola do endereço permanece elegível.",
+    };
+  }
+
+  return { kind: "SEND", sendable, cancelledAnswered, cancelledInvalid };
+}
+
+interface ReminderGroupCandidate {
+  batchId: number;
+  recipientEmailNormalized: string;
+}
+
+/**
+ * Reivindica o grupo inteiro de forma atômica. `FOR UPDATE` bloqueia as linhas
+ * do mesmo e-mail até o commit; a segunda transação vê PROCESSING e desiste.
+ * Isso garante um único worker por grupo, inclusive quando a linha primária
+ * muda ou quando todas as linhas são reatribuídas.
+ */
+export async function claimReminderGroup(input: {
+  batchId: number;
+  email: string;
+  now: Date;
+}): Promise<number[] | null> {
+  return prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<
+      Array<{ id: number; status: string; isPrimaryForEmail: boolean }>
+    >`
+      SELECT "id", "status", "isPrimaryForEmail"
+      FROM "public"."FeedbackReminder"
+      WHERE "batchId" = ${input.batchId}
+        AND "recipientEmailNormalized" = ${input.email}
+      FOR UPDATE
+    `;
+
+    if (rows.some((row) => row.status === "PROCESSING")) return null;
+
+    const pendingIds = rows
+      .filter((row) => row.status === "PENDING")
+      .map((row) => row.id);
+    if (pendingIds.length === 0) return null;
+
+    // Reconcilia o grupo antes de enviar: se a antiga linha primária já
+    // respondeu, promove a primeira escola ainda pendente.
+    const hasPendingPrimary = rows.some(
+      (row) => row.status === "PENDING" && row.isPrimaryForEmail,
+    );
+    if (!hasPendingPrimary) {
+      await tx.feedbackReminder.updateMany({
+        where: {
+          batchId: input.batchId,
+          recipientEmailNormalized: input.email,
+        },
+        data: { isPrimaryForEmail: false },
+      });
+      await tx.feedbackReminder.update({
+        where: { id: pendingIds[0] },
+        data: { isPrimaryForEmail: true },
+      });
+    }
+
+    await tx.feedbackReminder.updateMany({
+      where: { id: { in: pendingIds } },
+      data: {
+        status: "PROCESSING",
+        claimedAt: input.now,
+        attempts: { increment: 1 },
+      },
+    });
+
+    return pendingIds;
+  });
+}
+
+/**
+ * Linhas PROCESSING antigas indicam queda entre o claim e a gravação do
+ * resultado. Como o aceite SMTP pode ter ocorrido, NÃO voltam para PENDING:
+ * são encerradas como falha definitiva para nunca duplicar mensagem.
+ */
+export async function releaseStaleReminderProcessing(
+  now: Date = new Date(),
+): Promise<number> {
+  const cutoff = new Date(now.getTime() - REMINDER_PROCESSING_TIMEOUT_MS);
+
+  let stale: Array<{ batchId: number; campaignId: number }>;
+  try {
+    stale = await prisma.feedbackReminder.findMany({
+      where: {
+        status: "PROCESSING",
+        OR: [{ claimedAt: null }, { claimedAt: { lt: cutoff } }],
+      },
+      select: { batchId: true, campaignId: true },
+      take: 200,
+    });
+  } catch (error) {
+    if (isReminderStorageMissing(error)) return 0;
+    throw error;
+  }
+
+  if (stale.length === 0) return 0;
+
+  const updated = await prisma.feedbackReminder.updateMany({
+    where: {
+      status: "PROCESSING",
+      OR: [{ claimedAt: null }, { claimedAt: { lt: cutoff } }],
+    },
+    data: {
+      status: "FAILED_PERMANENT",
+      lastError:
+        "Tempo esgotado durante o envio; aceite SMTP incerto. Não reenviado automaticamente.",
+    },
+  });
+
+  const batchIds = [...new Set(stale.map((row) => row.batchId))];
+  for (const batchId of batchIds) {
+    const campaignId =
+      stale.find((row) => row.batchId === batchId)?.campaignId ?? null;
+    await logFeedbackAudit({
+      campaignId,
+      actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
+      action: "REMINDER_STALE_PROCESSING_FAILED",
+      metadata: { batchId },
+    });
+    await finalizeReminderBatchIfDone(batchId);
+  }
+
+  return updated.count;
+}
+
+/**
+ * Conclui lotes em SENDING que não têm mais linhas pendentes. Cobre o caso em
+ * que todas as escolas restantes responderam entre uma execução e outra.
+ */
+export async function finalizeSendingReminderBatches(
+  limit = 25,
+): Promise<number> {
+  let batches: Array<{ id: number; campaignId: number }>;
+  try {
+    batches = await prisma.feedbackReminderBatch.findMany({
+      where: { status: "SENDING" },
+      select: { id: true, campaignId: true },
+      orderBy: { updatedAt: "asc" },
+      take: Math.min(Math.max(limit, 1), 50),
+    });
+  } catch (error) {
+    if (isReminderStorageMissing(error)) return 0;
+    throw error;
+  }
+
+  let completed = 0;
+  for (const batch of batches) {
+    const pending = await prisma.feedbackReminder.count({
+      where: {
+        batchId: batch.id,
+        status: { in: ["PENDING", "PROCESSING"] },
+      },
+    });
+    if (pending > 0) continue;
+
+    const updated = await prisma.feedbackReminderBatch.updateMany({
+      where: { id: batch.id, status: "SENDING" },
+      data: {
+        status: "COMPLETED",
+        completedAt: new Date(),
+        sentAt: new Date(),
+      },
+    });
+    if (updated.count === 0) continue;
+
+    completed += 1;
+    await logFeedbackAudit({
+      campaignId: batch.campaignId,
+      actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
+      action: "REMINDER_BATCH_COMPLETED",
+      metadata: { batchId: batch.id },
+    });
+  }
+
+  return completed;
+}
+
+async function cancelReminderRows(input: {
+  batchId: number;
+  campaignId: number;
+  inviteId: number;
+  answeredIds: number[];
+  invalid: ReminderInvalidRow[];
+  answeredReason?: string;
+}): Promise<void> {
+  if (input.answeredIds.length > 0) {
+    await prisma.feedbackReminder.updateMany({
+      where: { id: { in: input.answeredIds } },
+      data: {
+        status: "SKIPPED_ANSWERED",
+        lastError:
+          input.answeredReason ||
+          "Resposta recebida antes do envio do lembrete.",
+      },
+    });
+
+    await logFeedbackAudit({
+      campaignId: input.campaignId,
+      inviteId: input.inviteId,
+      actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
+      action: "REMINDER_CANCELLED_ANSWERED",
+      metadata: { batchId: input.batchId, cancelled: input.answeredIds.length },
+    });
+  }
+
+  if (input.invalid.length > 0) {
+    const byReason = new Map<string, number[]>();
+    for (const row of input.invalid) {
+      const ids = byReason.get(row.reason);
+      if (ids) ids.push(row.id);
+      else byReason.set(row.reason, [row.id]);
+    }
+
+    for (const [reason, ids] of byReason) {
+      await prisma.feedbackReminder.updateMany({
+        where: { id: { in: ids } },
+        data: { status: "CANCELLED", lastError: reason },
+      });
+    }
+
+    await logFeedbackAudit({
+      campaignId: input.campaignId,
+      inviteId: input.inviteId,
+      actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
+      action: "REMINDER_CANCELLED_INVALID",
+      metadata: {
+        batchId: input.batchId,
+        cancelled: input.invalid.length,
+        reasons: [...new Set(input.invalid.map((row) => row.reason))],
+      },
+    });
+  }
+}
+
+async function releaseClaimedGroup(input: {
+  batchId: number;
+  email: string;
+  batchStatus: string;
+}): Promise<void> {
+  const terminal = ["CANCELLED", "COMPLETED"].includes(input.batchStatus);
+  await prisma.feedbackReminder.updateMany({
+    where: {
+      batchId: input.batchId,
+      recipientEmailNormalized: input.email,
+      status: "PROCESSING",
+    },
+    data: {
+      status: terminal ? "CANCELLED" : "PENDING",
+      lastError: terminal
+        ? "Lote encerrado antes do envio."
+        : "Lote não está em envio; aguardando retomada.",
+    },
+  });
+}
+
+async function loadReminderGroupRows(
+  batchId: number,
+  email: string,
+): Promise<ReminderGroupRow[]> {
+  return prisma.feedbackReminder.findMany({
+    where: { batchId, recipientEmailNormalized: email },
+    orderBy: { inviteId: "asc" },
+    select: {
+      id: true,
+      inviteId: true,
+      status: true,
+      recipientEmail: true,
+      recipientEmailNormalized: true,
+      ccStatus: true,
+      tokenCipher: true,
+      expiresAt: true,
+      attempts: true,
+      maxAttempts: true,
+      Invite: {
+        select: {
+          id: true,
+          status: true,
+          expiresAt: true,
+          FeedbackResponse: { select: { id: true } },
+          School: { select: REMINDER_SCHOOL_SELECT },
+        },
+      },
+    },
+  });
+}
+
+/**
+ * Processa um lote pequeno de lembretes.
+ *
+ * - A unidade de trabalho é o E-MAIL (grupo), não a linha primária.
+ * - O grupo inteiro é reivindicado atomicamente com `FOR UPDATE`, então dois
+ *   workers nunca processam o mesmo endereço ao mesmo tempo.
+ * - Antes do SMTP, o grupo é relido e revalidado por completo: respostas,
+ *   elegibilidade, e-mail institucional, expiração dos tokens, campanha e
+ *   estado do lote.
+ * - Linhas PROCESSING abandonadas viram falha definitiva e não são reenviadas.
  */
 export async function processFeedbackReminderQueue(options?: {
   limit?: number;
@@ -1041,418 +1480,369 @@ export async function processFeedbackReminderQueue(options?: {
     cancelledAnswered: 0,
   };
 
-  let dueJobs: QueueReminder[];
   try {
-    dueJobs = (await prisma.feedbackReminder.findMany({
+    await releaseStaleReminderProcessing(now);
+    await finalizeSendingReminderBatches(limit);
+
+    const due = await prisma.feedbackReminder.findMany({
       where: {
         status: "PENDING",
-        isPrimaryForEmail: true,
         nextAttemptAt: { lte: now },
         Batch: { status: "SENDING" },
       },
       orderBy: { nextAttemptAt: "asc" },
-      take: limit,
-      include: {
-        Batch: {
-          select: { id: true, status: true, subject: true, introText: true },
-        },
-        Campaign: {
-          select: {
-            id: true,
-            channel: true,
-            status: true,
-            deadline: true,
-          },
-        },
-        Invite: { select: { School: { select: REMINDER_SCHOOL_SELECT } } },
-      },
-    })) as QueueReminder[];
-  } catch (error) {
-    if (isReminderStorageMissing(error)) return result;
-    throw error;
-  }
-
-  if (dueJobs.length === 0) return result;
-
-  if (dueJobs.some((job) => job.Campaign.channel === "OFFICIAL")) {
-    baseUrl = assertOfficialUrlForCampaign(baseUrl);
-  }
-
-  for (const job of dueJobs) {
-    const claim = await prisma.feedbackReminder.updateMany({
-      where: { id: job.id, status: "PENDING" },
-      data: {
-        status: "PROCESSING",
-        claimedAt: new Date(),
-        attempts: { increment: 1 },
-      },
+      take: Math.min(limit * 20, 200),
+      select: { batchId: true, recipientEmailNormalized: true },
     });
-    if (claim.count === 0) {
-      result.skipped += 1;
-      continue;
+
+    const candidates: ReminderGroupCandidate[] = [];
+    const seen = new Set<string>();
+    for (const row of due) {
+      const key = `${row.batchId}:${row.recipientEmailNormalized}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(row);
+      if (candidates.length >= limit) break;
     }
 
-    result.processed += 1;
-    const attempts = job.attempts + 1;
+    if (candidates.length === 0) return result;
 
-    try {
-      const fresh = (await prisma.feedbackReminder.findUnique({
-        where: { id: job.id },
-        include: {
-          Batch: {
-            select: { id: true, status: true, subject: true, introText: true },
-          },
-          Campaign: {
-            select: {
-              id: true,
-              channel: true,
-              status: true,
-              deadline: true,
-            },
-          },
-          Invite: { select: { School: { select: REMINDER_SCHOOL_SELECT } } },
-        },
-      })) as QueueReminder | null;
+    // Todos os lembretes pertencem a campanhas oficiais.
+    baseUrl = assertOfficialUrlForCampaign(baseUrl);
 
-      if (!fresh) {
-        await prisma.feedbackReminder.update({
-          where: { id: job.id },
-          data: { status: "FAILED_PERMANENT", lastError: "Lembrete não encontrado." },
+    for (const candidate of candidates) {
+      let claimed: number[] | null = null;
+      try {
+        claimed = await claimReminderGroup({
+          batchId: candidate.batchId,
+          email: candidate.recipientEmailNormalized,
+          now,
         });
-        result.failedPermanent += 1;
-        continue;
+      } catch (error) {
+        if (isReminderStorageMissing(error)) return result;
+        if (isReminderClaimContention(error)) {
+          result.skipped += 1;
+          continue;
+        }
+        throw error;
       }
 
-      if (fresh.Batch.status !== "SENDING") {
-        await prisma.feedbackReminder.update({
-          where: { id: fresh.id },
-          data: {
-            status: ["CANCELLED", "COMPLETED"].includes(fresh.Batch.status)
-              ? "CANCELLED"
-              : "PENDING",
-            lastError: ["CANCELLED", "COMPLETED"].includes(fresh.Batch.status)
-              ? "Lote encerrado antes do envio."
-              : null,
-          },
-        });
+      if (!claimed) {
         result.skipped += 1;
         continue;
       }
 
-      const groupRows = await prisma.feedbackReminder.findMany({
-        where: {
-          batchId: fresh.batchId,
-          recipientEmailNormalized: fresh.recipientEmailNormalized,
-        },
-        orderBy: { inviteId: "asc" },
-        include: {
-          Invite: {
-            select: {
-              FeedbackResponse: { select: { id: true } },
-              School: { select: REMINDER_SCHOOL_SELECT },
+      result.processed += 1;
+
+      try {
+        const batch = await prisma.feedbackReminderBatch.findUnique({
+          where: { id: candidate.batchId },
+          include: {
+            Campaign: {
+              select: {
+                id: true,
+                channel: true,
+                status: true,
+                deadline: true,
+              },
             },
           },
-        },
-      });
-
-      if (fresh.Campaign.status === "CLOSED") {
-        await prisma.feedbackReminder.updateMany({
-          where: { id: { in: groupRows.map((row) => row.id) }, status: { in: ["PENDING", "PROCESSING"] } },
-          data: {
-            status: "CANCELLED",
-            lastError: "Campanha encerrada antes do envio do lembrete.",
-          },
         });
-        result.skipped += 1;
-        await finalizeReminderBatchIfDone(fresh.batchId);
-        continue;
-      }
 
-      const answeredRows = groupRows.filter(
-        (row) => row.Invite.FeedbackResponse,
-      );
-      if (answeredRows.length > 0) {
-        const answeredIds = answeredRows
-          .filter((row) => ["PENDING", "PROCESSING"].includes(row.status))
-          .map((row) => row.id);
-        if (answeredIds.length > 0) {
+        if (!batch) {
           await prisma.feedbackReminder.updateMany({
-            where: { id: { in: answeredIds } },
+            where: { id: { in: claimed } },
             data: {
-              status: "SKIPPED_ANSWERED",
-              lastError: "Resposta recebida antes do envio do lembrete.",
+              status: "FAILED_PERMANENT",
+              lastError: "Lote de lembretes não encontrado.",
             },
           });
-          result.cancelledAnswered += answeredIds.length;
+          result.failedPermanent += 1;
+          continue;
+        }
+
+        const rows = await loadReminderGroupRows(
+          candidate.batchId,
+          candidate.recipientEmailNormalized,
+        );
+
+        const decision = planReminderGroupSend({
+          rows,
+          now: new Date(),
+          batchStatus: batch.status,
+          campaignStatus: batch.Campaign.status,
+        });
+
+        if (decision.kind === "SKIP") {
+          await releaseClaimedGroup({
+            batchId: candidate.batchId,
+            email: candidate.recipientEmailNormalized,
+            batchStatus: batch.status,
+          });
+          result.skipped += 1;
+          await finalizeReminderBatchIfDone(candidate.batchId);
+          continue;
+        }
+
+        if (decision.kind === "CANCEL") {
+          await cancelReminderRows({
+            batchId: candidate.batchId,
+            campaignId: batch.Campaign.id,
+            inviteId: rows[0]?.inviteId ?? 0,
+            answeredIds: decision.cancelledAnswered,
+            invalid: decision.cancelledInvalid,
+            answeredReason: decision.reason,
+          });
+          result.cancelledAnswered += decision.cancelledAnswered.length;
+          result.failedPermanent += decision.cancelledInvalid.length;
+          result.skipped += 1;
+          await finalizeReminderBatchIfDone(candidate.batchId);
+          continue;
+        }
+
+        // Cancela respostas/falhas detectadas nesta primeira leitura.
+        await cancelReminderRows({
+          batchId: candidate.batchId,
+          campaignId: batch.Campaign.id,
+          inviteId: rows[0]?.inviteId ?? 0,
+          answeredIds: decision.cancelledAnswered,
+          invalid: decision.cancelledInvalid,
+        });
+        result.cancelledAnswered += decision.cancelledAnswered.length;
+        result.failedPermanent += decision.cancelledInvalid.length;
+
+        // Revalidação imediatamente antes do SMTP: relê lote, campanha e
+        // todas as linhas do grupo, inclusive as não primárias.
+        const freshBatch = await prisma.feedbackReminderBatch.findUnique({
+          where: { id: candidate.batchId },
+          include: {
+            Campaign: {
+              select: {
+                id: true,
+                channel: true,
+                status: true,
+                deadline: true,
+              },
+            },
+          },
+        });
+        const freshRows = await loadReminderGroupRows(
+          candidate.batchId,
+          candidate.recipientEmailNormalized,
+        );
+        const freshDecision = planReminderGroupSend({
+          rows: freshRows,
+          now: new Date(),
+          batchStatus: freshBatch?.status ?? "CANCELLED",
+          campaignStatus: freshBatch?.Campaign.status ?? "CLOSED",
+        });
+
+        if (!freshBatch || freshDecision.kind === "SKIP") {
+          await releaseClaimedGroup({
+            batchId: candidate.batchId,
+            email: candidate.recipientEmailNormalized,
+            batchStatus: freshBatch?.status ?? "CANCELLED",
+          });
+          result.skipped += 1;
+          await finalizeReminderBatchIfDone(candidate.batchId);
+          continue;
+        }
+
+        if (freshDecision.kind === "CANCEL") {
+          await cancelReminderRows({
+            batchId: candidate.batchId,
+            campaignId: freshBatch.Campaign.id,
+            inviteId: freshRows[0]?.inviteId ?? 0,
+            answeredIds: freshDecision.cancelledAnswered,
+            invalid: freshDecision.cancelledInvalid,
+            answeredReason: freshDecision.reason,
+          });
+          result.cancelledAnswered += freshDecision.cancelledAnswered.length;
+          result.failedPermanent += freshDecision.cancelledInvalid.length;
+          result.skipped += 1;
+          await finalizeReminderBatchIfDone(candidate.batchId);
+          continue;
+        }
+
+        await cancelReminderRows({
+          batchId: candidate.batchId,
+          campaignId: freshBatch.Campaign.id,
+          inviteId: freshRows[0]?.inviteId ?? 0,
+          answeredIds: freshDecision.cancelledAnswered,
+          invalid: freshDecision.cancelledInvalid,
+        });
+        result.cancelledAnswered += freshDecision.cancelledAnswered.length;
+        result.failedPermanent += freshDecision.cancelledInvalid.length;
+
+        const sendable = freshDecision.sendable;
+        const sender = sendable[0].row;
+        const recipientEmail = sender.recipientEmail;
+        const includeCc = !sendable.every((entry) => entry.row.ccStatus === "ACCEPTED");
+        const cc = includeCc ? FEEDBACK_OFFICIAL_CC : undefined;
+
+        const email = buildFeedbackReminderEmail({
+          schoolLinks: sendable.map((entry) => ({
+            schoolName: entry.row.Invite.School.name,
+            url: `${baseUrl}${feedbackSurveyPath(entry.token)}`,
+          })),
+          deadlineLabel: formatDeadlineLabel(freshBatch.Campaign.deadline),
+          recipientEmail,
+          baseUrl,
+          subject: freshBatch.subject,
+          introText: freshBatch.introText ?? undefined,
+        });
+
+        const sendResult = await sendMail({
+          to: recipientEmail,
+          cc,
+          replyTo: FEEDBACK_INSTITUTIONAL_CONTACT,
+          subject: email.subject,
+          html: email.html,
+          text: email.text,
+        });
+
+        const acceptance = analyzeMailAcceptance({
+          primary: recipientEmail,
+          cc,
+          accepted: sendResult.accepted,
+          rejected: sendResult.rejected,
+        });
+
+        const sendableIds = sendable.map((entry) => entry.row.id);
+
+        if (acceptance.primaryAccepted) {
+          const sentAt = new Date();
+          await prisma.$transaction([
+            prisma.feedbackReminder.update({
+              where: { id: sendable[0].row.id },
+              data: {
+                status: "SENT",
+                sentAt,
+                messageId: sendResult.messageId || null,
+                smtpResponse: sendResult.response || null,
+                lastError: null,
+                ccStatus: acceptance.ccStatus,
+                ccError: acceptance.ccError,
+                tokenCipher: null,
+              },
+            }),
+            prisma.feedbackReminder.updateMany({
+              where: {
+                id: { in: sendableIds.filter((id) => id !== sendable[0].row.id) },
+              },
+              data: {
+                status: "SENT",
+                sentAt,
+                lastError: null,
+                ccStatus: acceptance.ccStatus,
+                ccError: acceptance.ccError,
+                tokenCipher: null,
+              },
+            }),
+          ]);
+
+          result.sent += 1;
 
           await logFeedbackAudit({
-            campaignId: fresh.campaignId,
-            inviteId: fresh.inviteId,
+            campaignId: freshBatch.Campaign.id,
+            inviteId: sendable[0].row.inviteId,
             actor: {
               userId: "system:queue",
               name: "Worker de envio",
               role: "SYSTEM",
             },
-            action: "REMINDER_CANCELLED_ANSWERED",
+            action: acceptance.ccRejected
+              ? "REMINDER_SENT_CC_REJECTED"
+              : "REMINDER_SENT",
             metadata: {
-              batchId: fresh.batchId,
-              email: fresh.recipientEmailNormalized,
-              cancelled: answeredIds.length,
+              batchId: candidate.batchId,
+              to: recipientEmail,
+              cc: cc ?? null,
+              ccStatus: acceptance.ccStatus,
+              ccError: acceptance.ccError,
+              messageId: sendResult.messageId,
+              schools: sendable.map((entry) => entry.row.Invite.School.name),
+              answeredCancelled: freshDecision.cancelledAnswered.length,
+            },
+          });
+        } else {
+          const attempts = Math.max(
+            ...sendable.map((entry) => entry.row.attempts),
+          );
+          const maxAttempts = Math.max(
+            ...sendable.map((entry) => entry.row.maxAttempts),
+          );
+          const retryable = attempts < maxAttempts;
+          const primaryError =
+            "Servidor SMTP não aceitou o destinatário principal (escola).";
+
+          await prisma.$transaction([
+            prisma.feedbackReminder.updateMany({
+              where: { id: { in: sendableIds } },
+              data: {
+                status: retryable ? "PENDING" : "FAILED_TEMPORARY",
+                lastError: primaryError,
+                nextAttemptAt: retryable
+                  ? new Date(Date.now() + computeBackoffDelayMs(attempts))
+                  : new Date(),
+                ccStatus: acceptance.ccStatus,
+                ccError: acceptance.ccError,
+              },
+            }),
+            // Evita insistir no mesmo lote enquanto o operador revisa o erro.
+            prisma.feedbackReminderBatch.update({
+              where: { id: candidate.batchId },
+              data: { status: "PAUSED", pausedAt: new Date() },
+            }),
+          ]);
+
+          result.failedTemporary += 1;
+
+          await logFeedbackAudit({
+            campaignId: freshBatch.Campaign.id,
+            inviteId: sendable[0].row.inviteId,
+            actor: {
+              userId: "system:queue",
+              name: "Worker de envio",
+              role: "SYSTEM",
+            },
+            action: "REMINDER_PRIMARY_REJECTED",
+            metadata: {
+              batchId: candidate.batchId,
+              to: recipientEmail,
+              cc: cc ?? null,
+              ccStatus: acceptance.ccStatus,
+              retryable,
             },
           });
         }
-      }
+      } catch (error) {
+        const classified = classifySmtpError(error);
 
-      const pendingRows = groupRows.filter(
-        (row) =>
-          !row.Invite.FeedbackResponse &&
-          ["PENDING", "PROCESSING"].includes(row.status),
-      );
+        const claimedRows = await prisma.feedbackReminder.findMany({
+          where: {
+            batchId: candidate.batchId,
+            recipientEmailNormalized: candidate.recipientEmailNormalized,
+            status: "PROCESSING",
+          },
+          select: { attempts: true, maxAttempts: true },
+        });
+        const attempts = Math.max(
+          0,
+          ...claimedRows.map((row) => row.attempts),
+        );
+        const maxAttempts = Math.max(
+          1,
+          ...claimedRows.map((row) => row.maxAttempts),
+        );
+        const retryable =
+          classified.kind === "TEMPORARY" && attempts < maxAttempts;
 
-      if (pendingRows.length === 0) {
-        result.skipped += 1;
-        await finalizeReminderBatchIfDone(fresh.batchId);
-        continue;
-      }
-
-      // Se a linha primária respondeu (ou já não é a primeira pendente),
-      // promove a primeira escola ainda pendente do grupo.
-      let sender = pendingRows.find((row) => row.isPrimaryForEmail);
-      if (!sender) {
-        sender = pendingRows[0];
-        await prisma.$transaction([
-          prisma.feedbackReminder.updateMany({
-            where: {
-              batchId: fresh.batchId,
-              recipientEmailNormalized: fresh.recipientEmailNormalized,
-            },
-            data: { isPrimaryForEmail: false },
-          }),
-          prisma.feedbackReminder.update({
-            where: { id: sender.id },
-            data: { isPrimaryForEmail: true },
-          }),
-        ]);
-      }
-
-      if (
-        fresh.Campaign.channel === "OFFICIAL" &&
-        classifySchoolUnit(sender.Invite.School).type !== "SCHOOL"
-      ) {
         await prisma.feedbackReminder.updateMany({
           where: {
-            id: { in: pendingRows.map((row) => row.id) },
-          },
-          data: {
-            status: "CANCELLED",
-            lastError:
-              "Destinatário não é unidade escolar; reenvio oficial bloqueado.",
-          },
-        });
-        result.failedPermanent += 1;
-        await logFeedbackAudit({
-          campaignId: fresh.campaignId,
-          inviteId: sender.inviteId,
-          actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
-          action: "REMINDER_BLOCKED_INELIGIBLE",
-          metadata: { batchId: fresh.batchId, school: sender.Invite.School.name },
-        });
-        await finalizeReminderBatchIfDone(fresh.batchId);
-        continue;
-      }
-
-      const exclusion = feedbackReminderEmailExclusion(
-        sender.recipientEmail,
-      );
-      if (exclusion || !isValidSchoolEmail(sender.recipientEmail)) {
-        await prisma.feedbackReminder.updateMany({
-          where: { id: { in: pendingRows.map((row) => row.id) } },
-          data: {
-            status: "CANCELLED",
-            lastError:
-              exclusion || "E-mail institucional inválido para reenvio.",
-          },
-        });
-        result.failedPermanent += 1;
-        await logFeedbackAudit({
-          campaignId: fresh.campaignId,
-          inviteId: sender.inviteId,
-          actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
-          action: "REMINDER_BLOCKED_EMAIL",
-          metadata: { batchId: fresh.batchId },
-        });
-        await finalizeReminderBatchIfDone(fresh.batchId);
-        continue;
-      }
-
-      const links = pendingRows.map((row) => {
-        const token = row.tokenCipher
-          ? decryptFeedbackToken(row.tokenCipher)
-          : null;
-        if (!token) {
-          throw new Error("Token do lembrete indisponível para envio.");
-        }
-        return {
-          schoolName: row.Invite.School.name,
-          url: `${baseUrl}${feedbackSurveyPath(token)}`,
-          reminderId: row.id,
-        };
-      });
-
-      const email = buildFeedbackReminderEmail({
-        schoolLinks: links.map((link) => ({
-          schoolName: link.schoolName,
-          url: link.url,
-        })),
-        deadlineLabel: formatDeadlineLabel(fresh.Campaign.deadline),
-        recipientEmail: sender.recipientEmail,
-        baseUrl,
-        subject: fresh.Batch.subject,
-        introText: fresh.Batch.introText ?? undefined,
-      });
-
-      const includeCc = sender.ccStatus !== "ACCEPTED";
-      const cc = includeCc ? FEEDBACK_OFFICIAL_CC : undefined;
-
-      // Última checagem antes do SMTP: o lote pode ter sido pausado/cancelado
-      // enquanto a mensagem era montada.
-      const batchState = await prisma.feedbackReminderBatch.findUnique({
-        where: { id: fresh.batchId },
-        select: { status: true },
-      });
-      if (batchState?.status !== "SENDING") {
-        await prisma.feedbackReminder.updateMany({
-          where: { id: { in: pendingRows.map((row) => row.id) } },
-          data: {
-            status: ["CANCELLED", "COMPLETED"].includes(batchState?.status ?? "")
-              ? "CANCELLED"
-              : "PENDING",
-            lastError: "Lote encerrado antes do envio.",
-          },
-        });
-        result.skipped += 1;
-        await finalizeReminderBatchIfDone(fresh.batchId);
-        continue;
-      }
-
-      const sendResult = await sendMail({
-        to: sender.recipientEmail,
-        cc,
-        replyTo: FEEDBACK_INSTITUTIONAL_CONTACT,
-        subject: email.subject,
-        html: email.html,
-        text: email.text,
-      });
-
-      const acceptance = analyzeMailAcceptance({
-        primary: sender.recipientEmail,
-        cc,
-        accepted: sendResult.accepted,
-        rejected: sendResult.rejected,
-      });
-
-      const pendingIds = pendingRows.map((row) => row.id);
-
-      if (acceptance.primaryAccepted) {
-        const sentAt = new Date();
-        await prisma.$transaction([
-          prisma.feedbackReminder.update({
-            where: { id: sender.id },
-            data: {
-              status: "SENT",
-              sentAt,
-              messageId: sendResult.messageId || null,
-              smtpResponse: sendResult.response || null,
-              lastError: null,
-              ccStatus: acceptance.ccStatus,
-              ccError: acceptance.ccError,
-              tokenCipher: null,
-            },
-          }),
-          prisma.feedbackReminder.updateMany({
-            where: { id: { in: pendingIds.filter((id) => id !== sender.id) } },
-            data: {
-              status: "SENT",
-              sentAt,
-              lastError: null,
-              ccStatus: acceptance.ccStatus,
-              ccError: acceptance.ccError,
-              tokenCipher: null,
-            },
-          }),
-        ]);
-
-        result.sent += 1;
-
-        await logFeedbackAudit({
-          campaignId: fresh.campaignId,
-          inviteId: sender.inviteId,
-          actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
-          action: acceptance.ccRejected
-            ? "REMINDER_SENT_CC_REJECTED"
-            : "REMINDER_SENT",
-          metadata: {
-            batchId: fresh.batchId,
-            to: sender.recipientEmail,
-            cc: cc ?? null,
-            ccStatus: acceptance.ccStatus,
-            ccError: acceptance.ccError,
-            messageId: sendResult.messageId,
-            schools: links.map((link) => link.schoolName),
-            answeredCancelled: answeredRows.length,
-          },
-        });
-      } else {
-        const retryable = attempts < sender.maxAttempts;
-        const primaryError =
-          "Servidor SMTP não aceitou o destinatário principal (escola).";
-
-        await prisma.$transaction([
-          prisma.feedbackReminder.updateMany({
-            where: { id: { in: pendingIds } },
-            data: {
-              status: retryable ? "PENDING" : "FAILED_TEMPORARY",
-              lastError: primaryError,
-              nextAttemptAt: retryable
-                ? new Date(Date.now() + computeBackoffDelayMs(attempts))
-                : new Date(),
-              ccStatus: acceptance.ccStatus,
-              ccError: acceptance.ccError,
-            },
-          }),
-          prisma.feedbackReminderBatch.update({
-            where: { id: fresh.batchId },
-            data: { status: "PAUSED", pausedAt: new Date() },
-          }),
-        ]);
-
-        result.failedTemporary += 1;
-
-        await logFeedbackAudit({
-          campaignId: fresh.campaignId,
-          inviteId: sender.inviteId,
-          actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
-          action: "REMINDER_PRIMARY_REJECTED",
-          metadata: {
-            batchId: fresh.batchId,
-            to: sender.recipientEmail,
-            cc: cc ?? null,
-            ccStatus: acceptance.ccStatus,
-            retryable,
-          },
-        });
-      }
-    } catch (error) {
-      const classified = classifySmtpError(error);
-      const retryable =
-        classified.kind === "TEMPORARY" && attempts < job.maxAttempts;
-
-      try {
-        await prisma.feedbackReminder.updateMany({
-          where: {
-            batchId: job.batchId,
-            recipientEmailNormalized: job.recipientEmailNormalized,
-            status: { in: ["PENDING", "PROCESSING"] },
+            batchId: candidate.batchId,
+            recipientEmailNormalized: candidate.recipientEmailNormalized,
+            status: "PROCESSING",
           },
           data: {
             status: retryable
@@ -1466,41 +1856,46 @@ export async function processFeedbackReminderQueue(options?: {
               : new Date(),
           },
         });
-      } catch {
-        // A linha reivindicada ainda precisa sair de PROCESSING.
-        await prisma.feedbackReminder.update({
-          where: { id: job.id },
-          data: {
-            status: retryable ? "PENDING" : "FAILED_PERMANENT",
-            lastError: classified.message,
+
+        if (!retryable && classified.kind === "TEMPORARY") {
+          result.failedTemporary += 1;
+        } else if (!retryable) {
+          result.failedPermanent += 1;
+        }
+
+        await logFeedbackAudit({
+          campaignId:
+            (
+              await prisma.feedbackReminderBatch.findUnique({
+                where: { id: candidate.batchId },
+                select: { campaignId: true },
+              })
+            )?.campaignId ?? null,
+          inviteId: null,
+          actor: {
+            userId: "system:queue",
+            name: "Worker de envio",
+            role: "SYSTEM",
+          },
+          action: "REMINDER_SEND_FAILED",
+          metadata: {
+            batchId: candidate.batchId,
+            kind: classified.kind,
+            retryable,
+            attempts,
           },
         });
       }
 
-      if (!retryable && classified.kind === "TEMPORARY") {
-        result.failedTemporary += 1;
-      } else if (!retryable) {
-        result.failedPermanent += 1;
-      }
-
-      await logFeedbackAudit({
-        campaignId: job.campaignId,
-        inviteId: job.inviteId,
-        actor: { userId: "system:queue", name: "Worker de envio", role: "SYSTEM" },
-        action: "REMINDER_SEND_FAILED",
-        metadata: {
-          batchId: job.batchId,
-          kind: classified.kind,
-          retryable,
-          attempts,
-        },
-      });
+      await finalizeReminderBatchIfDone(candidate.batchId);
     }
 
-    await finalizeReminderBatchIfDone(job.batchId);
+    await finalizeSendingReminderBatches(limit);
+    return result;
+  } catch (error) {
+    if (isReminderStorageMissing(error)) return result;
+    throw error;
   }
-
-  return result;
 }
 
 /** Conclui o lote quando não restam linhas pendentes ou em processamento. */
@@ -1519,10 +1914,15 @@ export async function finalizeReminderBatchIfDone(
     });
     if (!batch || batch.status !== "SENDING") return;
 
-    await prisma.feedbackReminderBatch.update({
-      where: { id: batchId },
-      data: { status: "COMPLETED", completedAt: new Date(), sentAt: new Date() },
+    const updated = await prisma.feedbackReminderBatch.updateMany({
+      where: { id: batchId, status: "SENDING" },
+      data: {
+        status: "COMPLETED",
+        completedAt: new Date(),
+        sentAt: new Date(),
+      },
     });
+    if (updated.count === 0) return;
 
     await logFeedbackAudit({
       campaignId: batch.campaignId,
