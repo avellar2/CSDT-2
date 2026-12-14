@@ -3,6 +3,7 @@ import prisma from "@/utils/prisma";
 import { requireFeedbackAdmin } from "@/utils/feedback/adminAuth";
 import { getCampaignDetail, listInvites } from "@/utils/feedback/adminQueries";
 import { feedbackQueueWorkerEnabled } from "@/utils/feedback/config";
+import { getReminderStats } from "@/utils/feedback/reminders";
 import { FeedbackServiceError, logFeedbackAudit } from "@/utils/feedback/service";
 
 export default async function handler(
@@ -37,6 +38,7 @@ export default async function handler(
       return res.status(200).json({
         ...detail,
         invites,
+        reminders: await getReminderStats(campaignId),
         workerEnabled: feedbackQueueWorkerEnabled(),
       });
     } catch (error) {

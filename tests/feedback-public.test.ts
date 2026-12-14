@@ -8,17 +8,25 @@ const {
   inviteUpdate,
   responseFindUnique,
   responseCreate,
+  reminderFindUnique,
+  reminderUpdateMany,
 } = vi.hoisted(() => ({
   inviteFindUnique: vi.fn(),
   inviteUpdate: vi.fn(),
   responseFindUnique: vi.fn(),
   responseCreate: vi.fn(),
+  reminderFindUnique: vi.fn(),
+  reminderUpdateMany: vi.fn(),
 }));
 
 vi.mock("@/utils/prisma", () => {
   const txClient = {
     feedbackInvite: { findUnique: inviteFindUnique, update: inviteUpdate },
     feedbackResponse: { findUnique: responseFindUnique, create: responseCreate },
+    feedbackReminder: {
+      findUnique: reminderFindUnique,
+      updateMany: reminderUpdateMany,
+    },
   };
   return {
     default: {
@@ -75,6 +83,8 @@ describe("API pública da pesquisa", () => {
     inviteUpdate.mockReset();
     responseFindUnique.mockReset();
     responseCreate.mockReset();
+    reminderFindUnique.mockReset();
+    reminderUpdateMany.mockReset();
   });
 
   it("rejeita token implausível sem consultar o banco", async () => {
@@ -208,5 +218,89 @@ describe("API pública da pesquisa", () => {
     const result = await submitFeedbackResponse(token, validPayload());
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.status).toBe(409);
+  });
+
+  it("resolve token de lembrete para o convite original", async () => {
+    const reminderToken = generateFeedbackToken();
+    inviteFindUnique.mockResolvedValue(null);
+    reminderFindUnique.mockResolvedValue({
+      id: 77,
+      status: "SENT",
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      Invite: makeInvite(),
+    });
+    responseFindUnique.mockResolvedValue(null);
+
+    const view = await getPublicInviteView(reminderToken);
+
+    expect(view.state).toBe("available");
+    expect(view.school).toEqual({ name: "EM Teste" });
+    expect(reminderFindUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tokenHash: hashFeedbackToken(reminderToken) },
+      }),
+    );
+  });
+
+  it("token de lembrete de escola já respondida continua bloqueando duplicidade", async () => {
+    const reminderToken = generateFeedbackToken();
+    inviteFindUnique.mockResolvedValue(null);
+    reminderFindUnique.mockResolvedValue({
+      id: 77,
+      status: "SENT",
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      Invite: makeInvite(),
+    });
+    responseFindUnique.mockResolvedValue({ id: 99 });
+
+    const result = await submitFeedbackResponse(reminderToken, validPayload());
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(409);
+    expect(responseCreate).not.toHaveBeenCalled();
+  });
+
+  it("grava resposta do lembrete no convite original e cancela lembretes pendentes", async () => {
+    const reminderToken = generateFeedbackToken();
+    inviteFindUnique.mockResolvedValue(null);
+    reminderFindUnique.mockResolvedValue({
+      id: 77,
+      status: "SENT",
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      Invite: makeInvite(),
+    });
+    responseFindUnique.mockResolvedValue(null);
+    responseCreate.mockResolvedValue({ id: 43 });
+    inviteUpdate.mockResolvedValue({});
+    reminderUpdateMany.mockResolvedValue({ count: 1 });
+
+    const result = await submitFeedbackResponse(reminderToken, validPayload());
+
+    expect(result).toEqual({ ok: true, responseId: 43 });
+    expect(responseCreate.mock.calls[0][0].data.inviteId).toBe(10);
+    expect(responseCreate.mock.calls[0][0].data.schoolId).toBe(7);
+    expect(reminderUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          inviteId: 10,
+          status: { in: ["PENDING", "PROCESSING"] },
+        },
+      }),
+    );
+  });
+
+  it("token de lembrete cancelado é inválido", async () => {
+    const reminderToken = generateFeedbackToken();
+    inviteFindUnique.mockResolvedValue(null);
+    reminderFindUnique.mockResolvedValue({
+      id: 77,
+      status: "CANCELLED",
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      Invite: makeInvite(),
+    });
+    responseFindUnique.mockResolvedValue(null);
+
+    const view = await getPublicInviteView(reminderToken);
+    expect(view.state).toBe("invalid");
   });
 });

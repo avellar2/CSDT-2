@@ -5,7 +5,12 @@ import {
   processFeedbackQueue,
   type AuditActor,
 } from "@/utils/feedback/service";
-import { feedbackAppBaseUrl, feedbackQueueWorkerEnabled } from "@/utils/feedback/config";
+import { processFeedbackReminderQueue } from "@/utils/feedback/reminders";
+import {
+  FEEDBACK_QUEUE_BATCH_SIZE,
+  feedbackAppBaseUrl,
+  feedbackQueueWorkerEnabled,
+} from "@/utils/feedback/config";
 
 /**
  * Processa um lote pequeno da fila persistente.
@@ -49,11 +54,22 @@ export default async function handler(
 
   try {
     const limitRaw = Number(req.query.limit ?? req.body?.limit);
-    const result = await processFeedbackQueue({
-      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
-      baseUrl: feedbackAppBaseUrl(req.headers.host),
-    });
-    return res.status(200).json(result);
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 10) : undefined;
+    const baseUrl = feedbackAppBaseUrl(req.headers.host);
+
+    const result = await processFeedbackQueue({ limit, baseUrl });
+
+    // Lembretes usam a mesma cota do lote e nunca ultrapassam cinco mensagens
+    // por execução. Se não houve envio original, toda a cota fica disponível.
+    const remaining = Math.max(0, (limit ?? 5) - result.processed);
+    const reminderLimit = Math.min(remaining, FEEDBACK_QUEUE_BATCH_SIZE);
+    const reminders =
+      reminderLimit > 0
+        ? await processFeedbackReminderQueue({ limit: reminderLimit, baseUrl })
+        : null;
+
+    return res.status(200).json({ ...result, reminders });
   } catch (error) {
     if (error instanceof FeedbackServiceError) {
       return res.status(error.status).json({ error: error.message });
