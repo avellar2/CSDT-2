@@ -1178,6 +1178,25 @@ enum FeedbackAnswerKind {
   OPEN
 }
 
+enum FeedbackReminderBatchStatus {
+  DRAFT
+  READY
+  SENDING
+  PAUSED
+  COMPLETED
+  CANCELLED
+}
+
+enum FeedbackReminderStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED_TEMPORARY
+  FAILED_PERMANENT
+  CANCELLED
+  SKIPPED_ANSWERED
+}
+
 /// Versão imutável do questionário aplicado em uma campanha. Preserva o texto
 /// exato das perguntas/alternativas de cada campanha histórica.
 model FeedbackQuestionnaireVersion {
@@ -1212,11 +1231,13 @@ model FeedbackCampaign {
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
-  QuestionnaireVersion FeedbackQuestionnaireVersion @relation(fields: [questionnaireVersionId], references: [id])
-  FeedbackInvite       FeedbackInvite[]
-  FeedbackResponse     FeedbackResponse[]
-  FeedbackSendJob      FeedbackSendJob[]
-  FeedbackAuditLog     FeedbackAuditLog[]
+  QuestionnaireVersion  FeedbackQuestionnaireVersion @relation(fields: [questionnaireVersionId], references: [id])
+  FeedbackInvite        FeedbackInvite[]
+  FeedbackResponse      FeedbackResponse[]
+  FeedbackSendJob       FeedbackSendJob[]
+  FeedbackAuditLog      FeedbackAuditLog[]
+  FeedbackReminderBatch FeedbackReminderBatch[]
+  FeedbackReminder      FeedbackReminder[]
 
   @@index([status])
   @@index([channel, createdAt])
@@ -1245,10 +1266,11 @@ model FeedbackInvite {
   createdAt                DateTime             @default(now())
   updatedAt                DateTime             @updatedAt
 
-  Campaign         FeedbackCampaign  @relation(fields: [campaignId], references: [id])
-  School           School            @relation(fields: [schoolId], references: [id])
+  Campaign         FeedbackCampaign   @relation(fields: [campaignId], references: [id])
+  School           School             @relation(fields: [schoolId], references: [id])
   FeedbackResponse FeedbackResponse?
   FeedbackSendJob  FeedbackSendJob[]
+  FeedbackReminder FeedbackReminder[]
 
   @@index([campaignId, schoolId])
   @@index([campaignId, status])
@@ -1318,6 +1340,76 @@ model FeedbackSendJob {
   @@unique([inviteId])
   @@index([status, nextAttemptAt])
   @@index([campaignId, status])
+}
+
+/// Lote de lembretes de uma campanha oficial já enviada. Pertence sempre à
+/// campanha original; nunca cria outra campanha nem novos convites.
+model FeedbackReminderBatch {
+  id            Int                         @id @default(autoincrement())
+  campaignId    Int
+  status        FeedbackReminderBatchStatus @default(DRAFT)
+  subject       String
+  introText     String?
+  createdBy     String
+  createdByName String?
+  preparedAt    DateTime?
+  authorizedAt  DateTime?
+  authorizedBy  String?
+  sentAt        DateTime?
+  pausedAt      DateTime?
+  completedAt   DateTime?
+  createdAt     DateTime                    @default(now())
+  updatedAt     DateTime                    @updatedAt
+
+  Campaign         FeedbackCampaign   @relation(fields: [campaignId], references: [id])
+  FeedbackReminder FeedbackReminder[]
+
+  @@index([campaignId, status])
+  @@index([campaignId, createdAt])
+}
+
+/// Um lembrete por escola (convite original). Somente a linha primária de um
+/// e-mail compartilhado envia a mensagem; as demais espelham o resultado. O
+/// token é adicional ao token original e resolve para o MESMO convite, então
+/// continua valendo a regra de uma única resposta por escola.
+model FeedbackReminder {
+  id                       Int                    @id @default(autoincrement())
+  batchId                  Int
+  campaignId               Int
+  inviteId                 Int
+  tokenHash                String                 @unique
+  tokenCipher              String?
+  tokenHint                String?
+  recipientEmail           String
+  recipientEmailNormalized String
+  groupKey                 String?
+  isPrimaryForEmail        Boolean                @default(true)
+  status                   FeedbackReminderStatus @default(PENDING)
+  attempts                 Int                    @default(0)
+  maxAttempts              Int                    @default(4)
+  expiresAt                DateTime
+  nextAttemptAt            DateTime               @default(now())
+  claimedAt                DateTime?
+  sentAt                   DateTime?
+  messageId                String?
+  smtpResponse             String?
+  lastError                String?
+  ccStatus                 String?
+  ccError                  String?
+  createdAt                DateTime               @default(now())
+  updatedAt                DateTime               @updatedAt
+
+  Batch    FeedbackReminderBatch @relation(fields: [batchId], references: [id])
+  Campaign FeedbackCampaign      @relation(fields: [campaignId], references: [id])
+  Invite   FeedbackInvite        @relation(fields: [inviteId], references: [id])
+
+  @@unique([batchId, inviteId])
+  @@index([status, nextAttemptAt])
+  @@index([status, claimedAt])
+  @@index([batchId, status])
+  @@index([campaignId, status])
+  @@index([recipientEmailNormalized])
+  @@index([batchId, recipientEmailNormalized])
 }
 
 model FeedbackAuditLog {

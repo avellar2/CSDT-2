@@ -43,6 +43,27 @@ interface OverviewResponse {
     official: number;
     test: number;
   };
+  reminders: {
+    available: boolean;
+    campaignId: number | null;
+    campaignName: string | null;
+    respondedSchools: number;
+    unrespondedSchools: number;
+    eligibleForReminder: number;
+    prepared: number;
+    sent: number;
+    cancelledAnswered: number;
+    cancelled: number;
+    failed: number;
+    pending: number;
+    lastReminderAt: string | null;
+    activeBatch: {
+      id: number;
+      status: string;
+      prepared: number;
+      sent: number;
+    } | null;
+  };
   campaigns: unknown[];
   recentFailures: Array<{
     id: number;
@@ -199,6 +220,73 @@ export function AdminOverview({
           hint="respostas / convites"
         />
       </div>
+
+      {data.reminders && (
+        <section className="rounded-xl border border-blue-200 bg-blue-50/40 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <Mail className="h-4 w-4 text-[#1d4ed8]" /> Lembretes de não
+                respondentes
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-600">
+                {data.reminders.campaignName
+                  ? `Campanha: ${data.reminders.campaignName}`
+                  : "Nenhuma campanha oficial ativa."}{" "}
+                · Indicadores separados do primeiro envio.
+              </p>
+            </div>
+            {data.reminders.activeBatch && (
+              <span className="rounded-full bg-blue-100 px-2.5 py-1 text-[11px] font-medium text-blue-800">
+                Lote #{data.reminders.activeBatch.id} ·{" "}
+                {data.reminders.activeBatch.status}
+              </span>
+            )}
+          </div>
+
+          {!data.reminders.available ? (
+            <p className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Estrutura de lembretes indisponível no banco. Aplique a migration
+              aditiva <code>20261214120000_add_feedback_reminders</code>.
+            </p>
+          ) : (
+            <dl className="mt-3 grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+              <Row label="Convites originais" value={participation.invitationsTotal} />
+              <Row
+                label="Escolas respondentes"
+                value={data.reminders.respondedSchools}
+              />
+              <Row
+                label="Escolas não respondentes"
+                value={data.reminders.unrespondedSchools}
+              />
+              <Row
+                label="Elegíveis para lembrete"
+                value={data.reminders.eligibleForReminder}
+              />
+              <Row label="Lembretes preparados" value={data.reminders.prepared} />
+              <Row label="Lembretes enviados" value={data.reminders.sent} />
+              <Row
+                label="Cancelados por resposta"
+                value={data.reminders.cancelledAnswered}
+              />
+              <Row label="Falhas de envio" value={data.reminders.failed} />
+              <Row
+                label="Último lembrete"
+                value={
+                  data.reminders.lastReminderAt
+                    ? formatDateTime(data.reminders.lastReminderAt)
+                    : "—"
+                }
+              />
+              <Row
+                label="Taxa de participação"
+                value={`${participation.participationPercent}%`}
+              />
+            </dl>
+          )}
+        </section>
+      )}
 
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-5 py-4">
         <div className="flex items-start gap-3">

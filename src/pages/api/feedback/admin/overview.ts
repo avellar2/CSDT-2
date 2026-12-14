@@ -7,6 +7,7 @@ import {
   listCampaignSummaries,
 } from "@/utils/feedback/adminQueries";
 import { getRecipientPlan } from "@/utils/feedback/service";
+import { getReminderStats, loadReminderPlan } from "@/utils/feedback/reminders";
 import { summarizeRecipientPlan } from "@/utils/feedback/recipients";
 import {
   FEEDBACK_INSTITUTIONAL_CONTACT,
@@ -86,6 +87,57 @@ export default async function handler(
       (campaign) => campaign.channel === "OFFICIAL",
     );
 
+    // Indicadores de lembrete separados dos convites originais. A ausência da
+    // migration não derruba a visão geral: `available` fica false.
+    let reminders: {
+      available: boolean;
+      campaignId: number | null;
+      campaignName: string | null;
+      respondedSchools: number;
+      unrespondedSchools: number;
+      eligibleForReminder: number;
+      prepared: number;
+      sent: number;
+      cancelledAnswered: number;
+      cancelled: number;
+      failed: number;
+      pending: number;
+      lastReminderAt: Date | null;
+      activeBatch: Awaited<ReturnType<typeof getReminderStats>>["activeBatch"];
+    } = {
+      available: false,
+      campaignId: null,
+      campaignName: null,
+      respondedSchools: 0,
+      unrespondedSchools: 0,
+      eligibleForReminder: 0,
+      prepared: 0,
+      sent: 0,
+      cancelledAnswered: 0,
+      cancelled: 0,
+      failed: 0,
+      pending: 0,
+      lastReminderAt: null,
+      activeBatch: null,
+    };
+
+    if (dashboard.activeCampaign) {
+      const campaignId = dashboard.activeCampaign.id;
+      const [stats, plan] = await Promise.all([
+        getReminderStats(campaignId),
+        loadReminderPlan(campaignId).catch(() => null),
+      ]);
+      reminders = {
+        ...stats,
+        campaignId,
+        campaignName: dashboard.activeCampaign.name,
+        respondedSchools: plan?.plan.respondedSchools ?? dashboard.activeCampaign.responses,
+        unrespondedSchools:
+          plan?.plan.unrespondedSchools ?? dashboard.activeCampaign.pendingResponses,
+        eligibleForReminder: plan?.plan.eligibleSchools ?? 0,
+      };
+    }
+
     return res.status(200).json({
       eligibility: summarizeRecipientPlan(plan),
       participation: {
@@ -95,6 +147,7 @@ export default async function handler(
           participation.invitationsTotal - participation.responses,
         ),
       },
+      reminders,
       dashboard,
       responseCounts,
       campaigns: officialCampaigns.slice(0, 20),

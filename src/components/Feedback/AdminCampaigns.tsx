@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Eye,
   FileText,
+  MailWarning,
   Pause,
   Play,
   Plus,
@@ -20,6 +21,7 @@ import {
   formatDateTime,
 } from "./api";
 import { EmailPreviewModal, type EmailPreviewContent } from "./EmailPreviewModal";
+import { ReminderModal } from "./ReminderModal";
 
 interface CampaignSummary {
   id: number;
@@ -61,6 +63,26 @@ interface CampaignDetail {
     responses: number;
   };
   workerEnabled?: boolean;
+  reminders?: {
+    available: boolean;
+    prepared: number;
+    sent: number;
+    cancelledAnswered: number;
+    cancelled: number;
+    failed: number;
+    pending: number;
+    lastReminderAt: string | null;
+    activeBatch: {
+      id: number;
+      status: string;
+      subject: string;
+      createdAt: string;
+      prepared: number;
+      sent: number;
+      pending: number;
+      messages: number;
+    } | null;
+  };
   invites?: {
     total: number;
     rows: Array<{
@@ -140,6 +162,7 @@ export function AdminCampaigns() {
   const [detail, setDetail] = useState<CampaignDetail | null>(null);
   const [previewData, setPreviewData] = useState<PreviewResponse | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [reminderOpen, setReminderOpen] = useState(false);
 
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState("");
@@ -151,6 +174,10 @@ export function AdminCampaigns() {
   const [confirmChecked, setConfirmChecked] = useState(false);
   const [assisted, setAssisted] = useState(false);
   const processingRef = useRef(false);
+
+  const campaignStatus = detail?.campaign.status ?? null;
+  const reminderBatchStatus = detail?.reminders?.activeBatch?.status ?? null;
+  const selectedCampaignId = detail?.campaign.id ?? null;
 
   const loadCampaigns = useCallback(async () => {
     setLoading(true);
@@ -197,7 +224,9 @@ export function AdminCampaigns() {
   // Processamento assistido: substitui o cron (incompatível com o plano Hobby).
   // Só roda enquanto o operador mantém esta aba aberta e a campanha enviando.
   useEffect(() => {
-    if (!assisted || detail?.campaign.status !== "SENDING") return;
+    const queueActive =
+      campaignStatus === "SENDING" || reminderBatchStatus === "SENDING";
+    if (!assisted || !queueActive) return;
 
     let cancelled = false;
 
@@ -211,16 +240,27 @@ export function AdminCampaigns() {
           failedTemporary: number;
           failedPermanent: number;
           skipped: number;
+          reminders?: {
+            processed: number;
+            sent: number;
+            failedTemporary: number;
+            failedPermanent: number;
+            skipped: number;
+            cancelledAnswered: number;
+          } | null;
         }>("/api/feedback/admin/queue?limit=5", {
           method: "POST",
           body: JSON.stringify({}),
         });
         if (cancelled) return;
+        const reminderPart = result.reminders
+          ? ` Lembretes: ${result.reminders.processed} processado(s), ${result.reminders.sent} enviado(s), ${result.reminders.cancelledAnswered} cancelado(s) por resposta.`
+          : "";
         setNotice(
-          `Lote assistido: ${result.processed} processado(s), ${result.sent} enviado(s), ${result.failedTemporary} falha(s) temporária(s), ${result.failedPermanent} definitiva(s).`,
+          `Lote assistido: ${result.processed} processado(s), ${result.sent} enviado(s), ${result.failedTemporary} falha(s) temporária(s), ${result.failedPermanent} definitiva(s).${reminderPart}`,
         );
         await loadCampaigns();
-        if (detail?.campaign.id) await loadDetail(detail.campaign.id);
+        if (selectedCampaignId) await loadDetail(selectedCampaignId);
       } catch (err) {
         if (!cancelled) {
           setError(
@@ -250,17 +290,20 @@ export function AdminCampaigns() {
     };
   }, [
     assisted,
-    detail?.campaign.status,
-    detail?.campaign.id,
+    campaignStatus,
+    selectedCampaignId,
+    reminderBatchStatus,
     loadCampaigns,
     loadDetail,
   ]);
 
   useEffect(() => {
-    if (assisted && detail && detail.campaign.status !== "SENDING") {
+    const queueActive =
+      campaignStatus === "SENDING" || reminderBatchStatus === "SENDING";
+    if (assisted && detail && !queueActive) {
       setAssisted(false);
     }
-  }, [assisted, detail?.campaign.status]);
+  }, [assisted, detail, campaignStatus, reminderBatchStatus]);
 
   const createCampaign = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -406,12 +449,23 @@ export function AdminCampaigns() {
         failedTemporary: number;
         failedPermanent: number;
         skipped: number;
+        reminders?: {
+          processed: number;
+          sent: number;
+          failedTemporary: number;
+          failedPermanent: number;
+          skipped: number;
+          cancelledAnswered: number;
+        } | null;
       }>("/api/feedback/admin/queue?limit=10", {
         method: "POST",
         body: JSON.stringify({}),
       });
+      const reminderPart = result.reminders
+        ? ` Lembretes: ${result.reminders.processed} processado(s), ${result.reminders.sent} enviado(s), ${result.reminders.cancelledAnswered} cancelado(s) por resposta.`
+        : "";
       setNotice(
-        `Lote processado: ${result.processed} job(s), ${result.sent} enviado(s), ${result.failedTemporary} falha(s) temporária(s), ${result.failedPermanent} falha(s) definitiva(s), ${result.skipped} ignorado(s).`,
+        `Lote processado: ${result.processed} job(s), ${result.sent} enviado(s), ${result.failedTemporary} falha(s) temporária(s), ${result.failedPermanent} falha(s) definitiva(s), ${result.skipped} ignorado(s).${reminderPart}`,
       );
       await loadCampaigns();
       if (selectedId) await loadDetail(selectedId);
@@ -642,7 +696,19 @@ export function AdminCampaigns() {
                 <RefreshCw className={`h-3.5 w-3.5 ${busy === "queue" ? "animate-spin" : ""}`} />
                 Processar lote
               </button>
-              {detail.campaign.status === "SENDING" && (
+              {detail.campaign.channel === "OFFICIAL" &&
+                detail.campaign.status === "SENT" && (
+                  <button
+                    type="button"
+                    onClick={() => setReminderOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#1d4ed8] bg-blue-50 px-3 py-2 text-xs font-semibold text-[#1d4ed8] hover:bg-blue-100"
+                  >
+                    <MailWarning className="h-3.5 w-3.5" /> Reenviar para não
+                    respondentes ({detail.counts.invitesByStatus.SENT ?? 0})
+                  </button>
+                )}
+              {(detail.campaign.status === "SENDING" ||
+                detail.reminders?.activeBatch?.status === "SENDING") && (
                 <button
                   type="button"
                   onClick={() => setAssisted((value) => !value)}
@@ -710,6 +776,54 @@ export function AdminCampaigns() {
             />
             <MiniStat label="Respostas" value={detail.counts.responses} tone="success" />
           </div>
+
+          {detail.reminders?.available && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-3">
+              <p className="text-xs font-semibold text-slate-700">
+                Lembretes de não respondentes
+              </p>
+              <div className="mt-2 grid gap-2 text-[11px] text-slate-600 sm:grid-cols-2 lg:grid-cols-5">
+                <span>
+                  Preparados:{" "}
+                  <strong className="tabular-nums text-slate-800">
+                    {detail.reminders.prepared}
+                  </strong>
+                </span>
+                <span>
+                  Enviados:{" "}
+                  <strong className="tabular-nums text-slate-800">
+                    {detail.reminders.sent}
+                  </strong>
+                </span>
+                <span>
+                  Cancelados por resposta:{" "}
+                  <strong className="tabular-nums text-slate-800">
+                    {detail.reminders.cancelledAnswered}
+                  </strong>
+                </span>
+                <span>
+                  Falhas:{" "}
+                  <strong className="tabular-nums text-slate-800">
+                    {detail.reminders.failed}
+                  </strong>
+                </span>
+                <span>
+                  Último lembrete:{" "}
+                  <strong className="text-slate-800">
+                    {formatDateTime(detail.reminders.lastReminderAt)}
+                  </strong>
+                </span>
+              </div>
+              {detail.reminders.activeBatch && (
+                <p className="mt-2 border-t border-blue-200 pt-2 text-[11px] text-blue-900">
+                  Lote #{detail.reminders.activeBatch.id} —{" "}
+                  {detail.reminders.activeBatch.status} ·{" "}
+                  {detail.reminders.activeBatch.prepared} escola(s) ·{" "}
+                  {detail.reminders.activeBatch.sent} enviado(s)
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="grid gap-3 text-xs sm:grid-cols-2">
             <div className="rounded-lg bg-slate-50 p-3">
@@ -915,6 +1029,17 @@ export function AdminCampaigns() {
           preview={previewData.preview}
           onClose={() => setPreviewOpen(false)}
           title={`Pré-visualização — ${previewData.previewSchool ?? "exemplo"}`}
+        />
+      )}
+
+      {reminderOpen && detail && (
+        <ReminderModal
+          campaignId={detail.campaign.id}
+          onClose={() => setReminderOpen(false)}
+          onChanged={() => {
+            void loadCampaigns();
+            void loadDetail(detail.campaign.id);
+          }}
         />
       )}
 

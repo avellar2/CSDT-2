@@ -30,26 +30,64 @@ export type LoadedInvite = Prisma.FeedbackInviteGetPayload<{
   include: { School: { select: { name: true } }; Campaign: true };
 }> & { FeedbackResponse: { id: number } | null };
 
+export interface LoadedPublicInvite {
+  invite: LoadedInvite | null;
+  state: PublicInviteState;
+  /** Preenchido quando o link veio de um token de lembrete. */
+  reminderId?: number;
+}
+
 /**
  * Resolve o convite exclusivamente pelo hash do token. O token não carrega
  * IDs: não é possível trocar a escola alterando a URL.
+ *
+ * Aceita tanto o token original quanto um token adicional de lembrete. Os dois
+ * apontam para o MESMO FeedbackInvite, então a regra de uma resposta por
+ * escola continua garantida pelo índice único de FeedbackResponse.inviteId.
  */
 export async function loadPublicInvite(
   token: string,
-): Promise<{ invite: LoadedInvite | null; state: PublicInviteState }> {
+): Promise<LoadedPublicInvite> {
   if (!isPlausibleFeedbackToken(token)) {
     return { invite: null, state: "invalid" as PublicInviteState };
   }
 
-  const invite = await prisma.feedbackInvite.findUnique({
-    where: { tokenHash: hashFeedbackToken(token) },
+  const tokenHash = hashFeedbackToken(token);
+
+  let invite = await prisma.feedbackInvite.findUnique({
+    where: { tokenHash },
     include: {
       School: { select: { name: true } },
       Campaign: true,
     },
   });
 
-  if (!invite) return { invite: null, state: "invalid" };
+  let reminderId: number | undefined;
+  let reminderExpired = false;
+  let reminderInvalid = false;
+
+  if (!invite) {
+    // Token adicional de lembrete: resolve para o convite original.
+    const reminder = await prisma.feedbackReminder.findUnique({
+      where: { tokenHash },
+      include: {
+        Invite: {
+          include: {
+            School: { select: { name: true } },
+            Campaign: true,
+          },
+        },
+      },
+    });
+    if (!reminder) return { invite: null, state: "invalid" };
+
+    invite = reminder.Invite;
+    reminderId = reminder.id;
+    reminderExpired = reminder.expiresAt.getTime() < Date.now();
+    reminderInvalid = ["CANCELLED", "FAILED_TEMPORARY", "FAILED_PERMANENT"].includes(
+      reminder.status,
+    );
+  }
 
   const response = await prisma.feedbackResponse.findUnique({
     where: { inviteId: invite.id },
@@ -57,34 +95,63 @@ export async function loadPublicInvite(
   });
 
   if (response) {
-    return { invite: { ...invite, FeedbackResponse: response }, state: "answered" };
+    return {
+      invite: { ...invite, FeedbackResponse: response },
+      state: "answered",
+      reminderId,
+    };
   }
 
   if (invite.Campaign.status === "CLOSED") {
-    return { invite: { ...invite, FeedbackResponse: null }, state: "closed" };
+    return {
+      invite: { ...invite, FeedbackResponse: null },
+      state: "closed",
+      reminderId,
+    };
   }
 
-  if (invite.expiresAt.getTime() < Date.now()) {
+  if (reminderInvalid) {
+    return {
+      invite: { ...invite, FeedbackResponse: null },
+      state: "invalid",
+      reminderId,
+    };
+  }
+
+  if (invite.expiresAt.getTime() < Date.now() || reminderExpired) {
     if (invite.status !== "EXPIRED") {
       await prisma.feedbackInvite.update({
         where: { id: invite.id },
         data: { status: "EXPIRED" },
       });
     }
-    return { invite: { ...invite, FeedbackResponse: null }, state: "expired" };
+    return {
+      invite: { ...invite, FeedbackResponse: null },
+      state: "expired",
+      reminderId,
+    };
   }
 
   if (invite.status === "EXPIRED") {
-    return { invite: { ...invite, FeedbackResponse: null }, state: "expired" };
+    return {
+      invite: { ...invite, FeedbackResponse: null },
+      state: "expired",
+      reminderId,
+    };
   }
 
   if (invite.status === "FAILED" || invite.status === "EXCLUDED") {
-    return { invite: { ...invite, FeedbackResponse: null }, state: "invalid" };
+    return {
+      invite: { ...invite, FeedbackResponse: null },
+      state: "invalid",
+      reminderId,
+    };
   }
 
   return {
     invite: { ...invite, FeedbackResponse: null },
     state: "available",
+    reminderId,
   };
 }
 
@@ -125,7 +192,7 @@ export async function submitFeedbackResponse(
   payload: FeedbackSubmissionPayload,
   context: SubmitContext = {},
 ): Promise<SubmitResult> {
-  const { invite, state } = await loadPublicInvite(token);
+  const { invite, state, reminderId } = await loadPublicInvite(token);
 
   if (!invite) {
     return { ok: false, status: 404, errors: ["Link inválido."] };
@@ -190,6 +257,57 @@ export async function submitFeedbackResponse(
 
       return created;
     });
+
+    // Best-effort: uma resposta recebida tira da fila qualquer lembrete ainda
+    // pendente para a mesma escola. A checagem de resposta no worker continua
+    // sendo a garantia final antes de cada envio.
+    try {
+      const reminderClient = (
+        prisma as unknown as {
+          feedbackReminder?: {
+            updateMany: (args: unknown) => Promise<unknown>;
+          };
+        }
+      ).feedbackReminder;
+      if (reminderClient) {
+        await reminderClient.updateMany({
+          where: {
+            inviteId: invite.id,
+            status: { in: ["PENDING", "PROCESSING"] },
+          },
+          data: {
+            status: "SKIPPED_ANSWERED",
+            lastError: "Resposta recebida antes do envio do lembrete.",
+          },
+        });
+
+        // Se o lote ficou sem mensagens pendentes, conclui imediatamente em
+        // vez de deixá-lo em SENDING até a próxima execução da fila.
+        try {
+          const { finalizeSendingReminderBatches } = await import("./reminders");
+          await finalizeSendingReminderBatches(5);
+        } catch {
+          // A fila também conclui lotes vazios na próxima execução.
+        }
+      }
+    } catch {
+      // A resposta já foi gravada; a fila revalida a resposta antes de enviar.
+    }
+
+    if (reminderId) {
+      try {
+        const { logFeedbackAudit } = await import("./service");
+        await logFeedbackAudit({
+          campaignId: invite.campaignId,
+          inviteId: invite.id,
+          actor: { userId: "public:survey", name: "Formulário público", role: "PUBLIC" },
+          action: "REMINDER_RESPONSE_RECEIVED",
+          metadata: { reminderId },
+        });
+      } catch {
+        // Auditoria não pode impedir o registro da resposta.
+      }
+    }
 
     return { ok: true, responseId: response.id };
   } catch (error) {

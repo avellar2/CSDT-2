@@ -13,6 +13,56 @@ export const FEEDBACK_DEFAULT_SUBJECT =
 export const FEEDBACK_DEFAULT_INTRO =
   "O Centro de Suporte e Desenvolvimento Tecnológico (CSDT), da Secretaria Municipal de Educação, convida sua unidade escolar a participar de nossa Pesquisa de Feedback.";
 
+/**
+ * Lembrete para escolas que ainda não responderam. O assunto e o texto são os
+ * padrões do painel, mas o operador ADMTOTAL pode editá-los antes de preparar
+ * o lote. Nada é enviado na preparação.
+ */
+export const FEEDBACK_REMINDER_DEFAULT_SUBJECT =
+  "CSDT | Lembrete – Pesquisa de Feedback 2026";
+
+export const FEEDBACK_REMINDER_DEFAULT_INTRO = [
+  "Reiteramos o convite para que sua unidade escolar participe da Pesquisa de Feedback CSDT 2026.",
+  "",
+  "Até o momento, não identificamos o registro da resposta de sua unidade.",
+  "",
+  "A participação de vocês é fundamental para avaliarmos a qualidade dos nossos atendimentos e identificarmos oportunidades de melhoria nos serviços de suporte tecnológico prestados às unidades escolares.",
+  "",
+  "Solicitamos, por gentileza, que respondam ao questionário por meio do link disponibilizado abaixo.",
+  "",
+  "Agradecemos a colaboração e a parceria ao longo deste ano.",
+].join("\n");
+
+/** Frase que o ADMTOTAL precisa digitar para autorizar o reenvio. */
+export const FEEDBACK_REMINDER_CONFIRMATION_PHRASE =
+  "AUTORIZAR REENVIO DO LEMBRETE";
+
+/**
+ * Endereços pessoais que NÃO podem receber o lembrete oficial até que o
+ * cadastro da escola seja corrigido e validado pela SME. A lista é explícita
+ * de propósito: nenhum cadastro de School é alterado automaticamente.
+ *
+ * EM ALINE GONÇALVES DE LIMA (UNIDADE EM OBRA) usa um endereço pessoal no
+ * cadastro atual e fica fora do reenvio oficial.
+ */
+export const FEEDBACK_REMINDER_EXCLUDED_EMAILS = [
+  "vandersonavellar1997@gmail.com",
+] as const;
+
+/** Motivo da exclusão, ou null quando o endereço pode receber o lembrete. */
+export function feedbackReminderEmailExclusion(
+  email: string | null | undefined,
+): string | null {
+  const normalized = (email ?? "").trim().toLowerCase();
+  if (!normalized) return "Unidade sem e-mail cadastrado.";
+  if (
+    (FEEDBACK_REMINDER_EXCLUDED_EMAILS as readonly string[]).includes(normalized)
+  ) {
+    return "Endereço pessoal não validado como institucional; excluído do reenvio oficial.";
+  }
+  return null;
+}
+
 /** Validade padrão do link público, em dias, quando a campanha não define prazo. */
 export const FEEDBACK_TOKEN_TTL_DAYS = 60;
 

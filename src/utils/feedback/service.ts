@@ -192,7 +192,7 @@ export async function createCampaign(input: {
  * Bloqueia campanhas oficiais quando a URL pública não é a canônica HTTPS de
  * produção. Previews e localhost continuam permitidos apenas para testes.
  */
-function assertOfficialUrlForCampaign(baseUrl = feedbackAppBaseUrl()) {
+export function assertOfficialUrlForCampaign(baseUrl = feedbackAppBaseUrl()) {
   try {
     return assertOfficialBaseUrl(baseUrl);
   } catch (error) {
